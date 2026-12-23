@@ -1,6 +1,8 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <algorithm>
+
 namespace
 {
 const juce::StringArray masterIds { "master", "glueOn", "glueThresh", "glueRatio", "glueAttack", "glueRelease", "glueMakeup",
@@ -295,6 +297,14 @@ bool KbkStudioProcessor::chopToPads (const juce::AudioBuffer<float>& audio, doub
         how_ = " (equal slices)";
     }
 
+    spreadToPads (audio, rate, name, ranges, sourceBpm);
+    setStatus ("Chopped \"" + name + "\" into " + juce::String ((int) ranges.size()) + " pads" + how_ + ". Play them from your keyboard.");
+    return true;
+}
+
+void KbkStudioProcessor::spreadToPads (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name,
+                                       const std::vector<kbk::Range>& ranges, double sourceBpm)
+{
     snapshotForUndo();
     sampler.stopAll();
     for (int i = 0; i < kbk::numPads; ++i)
@@ -319,8 +329,8 @@ bool KbkStudioProcessor::chopToPads (const juce::AudioBuffer<float>& audio, doub
         sampler.setPad (i, p);
     }
     sampler.selectedPad = 0;
-    setStatus ("Chopped \"" + name + "\" into " + juce::String ((int) ranges.size()) + " pads" + how_ + ". Play them from your keyboard.");
-    return true;
+    chopLines.clear();
+    chopLinesPad = -1;
 }
 
 void KbkStudioProcessor::chopPad (int pad, ChopHow how)
@@ -335,6 +345,116 @@ void KbkStudioProcessor::chopPad (int pad, ChopHow how)
         how = ChopHow::Hits;
     auto audio = p.audio; // keep it alive while the pads are replaced
     chopToPads (*audio, p.sourceRate, p.name, how);
+}
+
+// ---- custom chop lines --------------------------------------------------------------
+
+const std::vector<double>& KbkStudioProcessor::hitsOf (int pad)
+{
+    const auto p = sampler.getPad (pad);
+    if (! p.loaded())
+    {
+        padHits.clear();
+        padHitsAudio = nullptr;
+    }
+    else if (padHitsAudio != p.audio.get())
+    {
+        padHits = kbk::hitTimes (*p.audio, p.sourceRate, 0.15f);
+        padHitsAudio = p.audio.get();
+    }
+    return padHits;
+}
+
+static std::pair<double, double> trimmedSeconds (const kbk::Pad& p)
+{
+    const double d = p.seconds();
+    return { juce::jmin (p.start, p.end) * d, juce::jmax (p.start, p.end) * d };
+}
+
+void KbkStudioProcessor::setChopLines (int pad, std::vector<double> lines)
+{
+    const double d = sampler.getPad (pad).seconds();
+    lines.erase (std::remove_if (lines.begin(), lines.end(), [d] (double t) { return t < 0.0 || t >= d; }), lines.end());
+    std::sort (lines.begin(), lines.end());
+    chopLines = std::move (lines);
+    chopLinesPad = pad;
+}
+
+double KbkStudioProcessor::snapLine (int pad, double t)
+{
+    return snapLines ? kbk::snapToHit (t, hitsOf (pad)) : t;
+}
+
+void KbkStudioProcessor::markEqualLines (int pad, int count)
+{
+    const auto p = sampler.getPad (pad);
+    if (! p.loaded())
+        return;
+    const auto [a, b] = trimmedSeconds (p);
+    setChopLines (pad, kbk::equalLines (a, b, count));
+    setStatus (juce::String (count) + " equal chops marked. Drag a line to move it, then Chop at lines.");
+}
+
+void KbkStudioProcessor::markHitLines (int pad)
+{
+    const auto p = sampler.getPad (pad);
+    if (! p.loaded())
+        return;
+    const auto [a, b] = trimmedSeconds (p);
+    std::vector<double> l;
+    for (auto h : hitsOf (pad))
+        if (h >= a && h < b)
+            l.push_back (h);
+    setChopLines (pad, l);
+    setStatus (l.empty() ? juce::String ("No clear hits in this sample. Click the waveform to place chops yourself.")
+                         : juce::String ((int) l.size()) + " hits marked. Remove the ones you don't want (double-click), then Chop at lines.");
+}
+
+void KbkStudioProcessor::markGridLines (int pad, double beats)
+{
+    const auto p = sampler.getPad (pad);
+    if (! p.loaded())
+        return;
+    double bpm = p.bpm;
+    if (bpm <= 0.0)
+        bpm = kbk::estimateTempo (*p.audio, p.sourceRate);
+    if (bpm <= 0.0)
+    {
+        setStatus ("Couldn't find the tempo of this sample. Use equal chops or click to place chops.", true);
+        return;
+    }
+    auto [a, b] = trimmedSeconds (p);
+    const auto& hits = hitsOf (pad);
+    for (auto h : hits) // start on the first hit
+        if (h >= a && h < b)
+        {
+            a = h;
+            break;
+        }
+    setChopLines (pad, kbk::gridLines (a, b, bpm, beats));
+    setStatus ("Chop every " + juce::String (beats, beats < 1.0 ? 1 : 0) + " beat" + (beats == 1.0 ? "" : "s") + " at "
+               + juce::String (bpm, 1) + " BPM, from the first hit. (Half or double feel off? Use equal chops instead.)");
+}
+
+void KbkStudioProcessor::chopPadAtLines (int pad)
+{
+    const auto p = sampler.getPad (pad);
+    if (! p.loaded())
+    {
+        setStatus ("Load a song or loop on this pad first.", true);
+        return;
+    }
+    const auto [a, b] = trimmedSeconds (p);
+    const auto ranges = kbk::rangesFromLines (chopLinesPad == pad ? chopLines : std::vector<double> {}, a, b);
+    if (ranges.size() < 2)
+    {
+        setStatus ("Click the waveform to place at least one chop line first (or Mark equal).", true);
+        return;
+    }
+    auto audio = p.audio; // keep it alive while the pads are replaced
+    const auto name = p.name;
+    spreadToPads (*audio, p.sourceRate, name, ranges, p.bpm);
+    setStatus ("Chopped \"" + name + "\" into " + juce::String ((int) ranges.size()) + " pads at your chop lines. Undo puts the pads back.");
 }
 
 void KbkStudioProcessor::undoChop()
@@ -352,6 +472,8 @@ void KbkStudioProcessor::clearPad (int pad)
 {
     sampler.stopPad (pad);
     sampler.setPad (pad, kbk::Pad());
+    if (chopLinesPad == pad)
+        chopLines.clear();
     sendChangeMessage();
 }
 

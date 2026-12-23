@@ -165,6 +165,56 @@ std::vector<Range> chopEqual (double durationSec, int count)
     return r;
 }
 
+std::vector<double> equalLines (double from, double to, int count)
+{
+    count = juce::jlimit (1, 64, count);
+    std::vector<double> l;
+    if (to <= from)
+        return l;
+    for (int i = 0; i < count; ++i)
+        l.push_back (from + (to - from) * i / count);
+    return l;
+}
+
+std::vector<double> gridLines (double from, double to, double bpm, double beats, int max)
+{
+    std::vector<double> l;
+    if (to <= from || bpm <= 0.0 || beats <= 0.0)
+        return l;
+    const double step = 60.0 / bpm * beats;
+    for (double t = from; t < to - 0.005 && (int) l.size() < max; t += step)
+        l.push_back (t);
+    return l;
+}
+
+double snapToHit (double t, const std::vector<double>& hits, double maxDist)
+{
+    double best = t, bestD = maxDist;
+    for (auto h : hits)
+        if (std::abs (h - t) <= bestD)
+        {
+            bestD = std::abs (h - t);
+            best = h;
+        }
+    return best;
+}
+
+std::vector<Range> rangesFromLines (std::vector<double> lines, double from, double to, int max, double minGap)
+{
+    std::vector<Range> r;
+    if (to - from < minGap)
+        return r;
+    lines.push_back (from);
+    std::sort (lines.begin(), lines.end());
+    std::vector<double> kept;
+    for (auto t : lines)
+        if (t >= from && t < to - minGap && (kept.empty() || t - kept.back() >= minGap))
+            kept.push_back (t);
+    for (size_t i = 0; i < kept.size() && (int) r.size() < max; ++i)
+        r.push_back ({ kept[i], i + 1 < kept.size() ? kept[i + 1] : to });
+    return r;
+}
+
 std::vector<Range> chopAtHits (const juce::AudioBuffer<float>& audio, double sampleRate, int count)
 {
     const double dur = audio.getNumSamples() / sampleRate;

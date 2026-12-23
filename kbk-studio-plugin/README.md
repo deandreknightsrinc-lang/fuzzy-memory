@@ -7,6 +7,7 @@ A 16-pad sampler for Logic Pro (Audio Unit), with VST3 and a standalone app, tha
   - **Loops and breaks** (up to 20 s): cut at every hit.
   - **One-shots** (1.5 s or less): stay on one pad.
   - Chops cut each other off like an MPC (switchable), and **Undo** puts the old pads back. **Chop across pads** re-chops the selected pad: smart, by hits, or 4/8/16 equal slices. It's the same chop as the [KBK Studio web app](../kbk-studio/).
+- **Custom chops:** under the pad's waveform, **Mark equal** cuts the trimmed part into 2–16 even pieces, **Mark grid** puts a chop every ½ beat up to every 4 bars at the sample's tempo (from the first hit), and **Mark hits** starts you from the hits. Click the waveform to add a chop line, drag a line to move it, double-click or right-click to remove it. ←/→ nudges the selected line 10 ms (Shift: 1 ms), and Delete removes it. **Snap** lands lines on the nearest hit. **Chop at lines** puts each piece on its own pad (first 16), and **Undo** puts the pads back. The gold trim lines still drag to trim.
 - **Pads:** level, tune (±24 semitones), pan, start/end trim (drag the gold lines on the waveform), one-shot / hold / loop, reverse, choke groups, MIDI learn, and export a pad as WAV.
 - **Your keyboard:**
   - **Pads** mode: 16 keys from C1 (36) play pads 1–16 (MPC layout). **Learn from key** moves pad 1 to any key.
@@ -46,7 +47,7 @@ build/KBKStudioTests_artefacts/Release/KBKStudioTests   # engine tests
 
 ## Files
 
-- `Source/Engine/AutoChop.*`: onset detection, tempo, smart chop, hits, equal slices
+- `Source/Engine/AutoChop.*`: onset detection, tempo, smart chop, hits, equal slices, custom chop lines
 - `Source/Engine/PadSampler.*`: the 16 pads, voices, MIDI routing, choke, master bus
 - `Source/Engine/Analysis.*`: Analyze (LUFS, key, tempo, brightness) and the Suno prompt
 - `Source/Engine/NeuralTone.*`: Neural Tone (NAM model loading, sample-rate conversion, In/Drive/Mix/Out)
