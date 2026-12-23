@@ -2,7 +2,7 @@
 // doesn't empty the pads.
 
 const DB = 'kbk-studio';
-const VERSION = 1;
+const VERSION = 2;
 let dbp = null;
 
 function open() {
@@ -14,6 +14,18 @@ function open() {
         if (!db.objectStoreNames.contains('pads')) db.createObjectStore('pads');
         if (!db.objectStoreNames.contains('library')) db.createObjectStore('library', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings');
+        // v2: a small list entry per library item, so opening the studio doesn't
+        // load every saved song into memory. The audio loads when it's used.
+        if (!db.objectStoreNames.contains('libmeta')) {
+          const meta = db.createObjectStore('libmeta', { keyPath: 'id' });
+          const cur = req.transaction.objectStore('library').openCursor();
+          cur.onsuccess = () => {
+            const c = cur.result;
+            if (!c) return;
+            meta.put(metaOf({ ...c.value, clip: unpackClip(c.value.clip) }));
+            c.continue();
+          };
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -60,17 +72,56 @@ export async function loadPads() {
   return out;
 }
 
+// Name, length and a 256-column waveform: enough to list it without the audio.
+const META_COLS = 256;
+function metaOf(entry) {
+  const { clip, ...rest } = entry;
+  const ch = clip?.channels || [];
+  const n = ch[0]?.length || 0;
+  const pk = new Float32Array(META_COLS * 2);
+  for (let b = 0; b < META_COLS && n; b++) {
+    const a = Math.floor((b * n) / META_COLS), e = Math.max(a + 1, Math.floor(((b + 1) * n) / META_COLS));
+    let lo = 0, hi = 0;
+    const step = Math.max(1, Math.floor((e - a) / 400)); // sampled: plenty for a thumbnail
+    for (const c of ch) for (let i = a; i < e; i += step) { const v = c[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    pk[b * 2] = lo; pk[b * 2 + 1] = hi;
+  }
+  return { ...rest, duration: clip ? n / clip.sampleRate : 0, peaks: pk };
+}
+
 export async function saveClip(entry) {
-  return tx('library', 'readwrite', (s) => s.put({ ...entry, clip: packClip(entry.clip) }));
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['library', 'libmeta'], 'readwrite');
+    t.objectStore('library').put({ ...entry, clip: packClip(entry.clip) });
+    t.objectStore('libmeta').put(metaOf(entry));
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
 }
 
 export async function deleteClip(id) {
-  return tx('library', 'readwrite', (s) => s.delete(id));
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['library', 'libmeta'], 'readwrite');
+    t.objectStore('library').delete(id);
+    t.objectStore('libmeta').delete(id);
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+  });
 }
 
+// The list only: { id, name, source, added, duration, peaks }. No audio.
 export async function loadLibrary() {
-  const all = await tx('library', 'readonly', (s) => s.getAll());
-  return (all || []).map((e) => ({ ...e, clip: unpackClip(e.clip) })).sort((a, b) => b.added - a.added);
+  const all = await tx('libmeta', 'readonly', (s) => s.getAll());
+  return (all || []).sort((a, b) => b.added - a.added);
+}
+
+// One item's audio, when it's played, chopped or opened.
+export async function getClip(id) {
+  const e = await tx('library', 'readonly', (s) => s.get(id));
+  return e ? unpackClip(e.clip) : null;
 }
 
 export async function getSetting(key, fallback) {
