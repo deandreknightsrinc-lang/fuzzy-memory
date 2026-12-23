@@ -173,6 +173,26 @@ int main()
     });
 
     // ---- links ------------------------------------------------------------------------
+    run ("chop lines: equal, grid, snap, pieces", []
+    {
+        auto e = kbk::equalLines (1.0, 5.0, 4);
+        CHECK (e.size() == 4 && std::abs (e[0] - 1.0) < 1e-9 && std::abs (e[3] - 4.0) < 1e-9, "4 equal lines from 1 s");
+        auto g = kbk::gridLines (0.0, 8.0, 120.0, 4.0);
+        CHECK (g.size() == 4 && std::abs (g[1] - 2.0) < 1e-9, "a bar at 120 BPM is 2 s");
+        CHECK ((int) kbk::gridLines (0.0, 600.0, 120.0, 0.5).size() == 64, "grid stops at 64 lines");
+        CHECK (std::abs (kbk::snapToHit (1.02, { 0.5, 1.0, 1.5 }) - 1.0) < 1e-9, "snaps to the hit 20 ms away");
+        CHECK (std::abs (kbk::snapToHit (1.2, { 0.5, 1.0, 1.5 }) - 1.2) < 1e-9, "too far to snap");
+        auto r = kbk::rangesFromLines ({ 3.0, 1.0, 1.004, 9.0, 2.0 }, 0.0, 4.0);
+        CHECK (r.size() == 4, "line at 0 added, near-duplicate and outside lines dropped, got " + juce::String ((int) r.size()));
+        CHECK (std::abs (r[1].first - 1.0) < 1e-9 && std::abs (r[1].second - 2.0) < 1e-9, "back to back");
+        CHECK (std::abs (r.back().second - 4.0) < 1e-9, "last piece ends at the end");
+        std::vector<double> many;
+        for (int i = 0; i < 20; ++i)
+            many.push_back (i * 0.5);
+        auto capped = kbk::rangesFromLines (many, 0.0, 10.0);
+        CHECK (capped.size() == 16 && std::abs (capped.back().second - 8.0) < 1e-9, "16 pieces, the last ends at the next line");
+    });
+
     run ("links: share links, video pages, DRM", []
     {
         using K = kbk::LinkInfo::Kind;

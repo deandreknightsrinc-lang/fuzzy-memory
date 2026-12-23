@@ -43,6 +43,17 @@ std::vector<double> hitTimes (const juce::AudioBuffer<float>& audio, double samp
 // `count` equal slices.
 std::vector<Range> chopEqual (double durationSec, int count);
 
+// ---- chop lines (the pad editor's custom chops; same rules as the web app) ----
+// Chop lines that cut [from, to) into `count` equal pieces (the first line is at `from`).
+std::vector<double> equalLines (double from, double to, int count);
+// A line every `beats` beats at `bpm`, from `from` up to `to` (at most `max` lines).
+std::vector<double> gridLines (double from, double to, double bpm, double beats, int max = 64);
+// The nearest hit within `maxDist` seconds, or `t` itself.
+double snapToHit (double t, const std::vector<double>& hits, double maxDist = 0.05);
+// Sorted, de-duplicated lines inside [from, to) turned into back-to-back pieces.
+// A line always sits at `from`. Stops after `max` pieces; the last ends at the next line.
+std::vector<Range> rangesFromLines (std::vector<double> lines, double from, double to, int max = 16, double minGap = 0.01);
+
 // Copies [start, end) out of the audio with 3 ms fades so a cut never clicks.
 juce::AudioBuffer<float> cut (const juce::AudioBuffer<float>& audio, double sampleRate, Range range);
 } // namespace kbk

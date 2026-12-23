@@ -48,6 +48,18 @@ public:
     bool chopToPads (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name, ChopHow how);
     void chopPad (int pad, ChopHow how);
     void undoChop();
+
+    // Custom chops: lines on one pad's sample (seconds), set from the pad editor.
+    std::vector<double> chopLines;
+    int chopLinesPad = -1;
+    bool snapLines = true;
+    void setChopLines (int pad, std::vector<double> lines); // sorted, kept inside the sample
+    void markEqualLines (int pad, int count);               // inside the trimmed part
+    void markHitLines (int pad);
+    void markGridLines (int pad, double beats);             // at the pad's BPM
+    double snapLine (int pad, double t);                    // to the nearest hit when snapping is on
+    // Spreads the pieces between the lines (inside the trim) across the pads.
+    void chopPadAtLines (int pad);
     bool canUndo() const { return ! undoKit.empty(); }
     void clearPad (int pad);
     void updatePad (int pad, const std::function<void (kbk::Pad&)>& change);
@@ -109,6 +121,11 @@ private:
     juce::ThreadPool pool { 1 };
     std::vector<kbk::Pad> undoKit;
     void snapshotForUndo();
+    void spreadToPads (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name,
+                       const std::vector<kbk::Range>& ranges, double sourceBpm);
+    const std::vector<double>& hitsOf (int pad); // cached per sample
+    std::vector<double> padHits;
+    const void* padHitsAudio = nullptr;
     void applyAmp (const std::string& json, const juce::String& name, bool announce);
     std::string ampJson; // kept so the project reopens with the same amp
     std::atomic<bool> masterDirty { true };

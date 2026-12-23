@@ -51,12 +51,21 @@ public:
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
-    std::function<void()> onChange;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+    std::function<void()> onChange, onLinesChange;
+    int selectedLine = -1;
 
 private:
     KbkStudioProcessor& proc;
     int pad = 0;
-    bool draggingStart = true;
+    enum class Drag { None, Start, End, Line } drag = Drag::None;
+    double toSec (int x) const;
+    int toX (double sec) const;
+    int lineNear (int x, int within = 6) const;
+    void linesChanged();
 };
 
 juce::Colour padColour (int index);
@@ -133,6 +142,12 @@ private:
     kbkui::WaveView wave { proc };
     juce::TextButton openButton { "Open file..." }, urlButton { "Load link" }, chopButton { "Chop across pads" },
         clearButton { "Clear pad" }, exportButton { "Export WAV..." }, learnButton { "Learn note" };
+    // custom chops (under the waveform)
+    juce::ComboBox equalBox, gridBox;
+    juce::TextButton markEqualButton { "Mark equal" }, markGridButton { "Mark grid" }, markHitsButton { "Mark hits" },
+        clearLinesButton { "Clear" }, chopLinesButton { "Chop at lines" };
+    juce::ToggleButton snapToggle { "Snap" };
+    void updateLinesButton();
     juce::TextEditor urlBox;
     juce::ComboBox chopBox, modeBox, chokeBox;
     juce::ToggleButton reverseToggle { "Reverse" };
