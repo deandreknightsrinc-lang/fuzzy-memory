@@ -60,7 +60,7 @@ button.ghost { background: transparent; }
 button.danger { color: #ff9a9a; }
 button.big { font-size: 18px; padding: 14px 26px; }
 
-select, input[type="url"], input[type="text"] {
+select, input[type="url"], input[type="text"], input[type="number"] {
   background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 7px 10px; min-width: 0;
 }
 input[type="url"]:focus, select:focus { outline: none; border-color: var(--gold); box-shadow: 0 0 0 3px rgba(232, 185, 49, 0.15); }
@@ -254,3 +254,13 @@ main { max-width: 1280px; margin: 0 auto; padding: 18px; }
   .pad-note, .pad-key { display: none; }
   .pad-name { font-size: 11px; }
 }
+
+/* chop editor */
+.chop-panel { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; background: rgba(139, 92, 246, 0.05); }
+.chop-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.chop-head .sub { color: var(--muted); font-size: 12px; }
+.chop-panel .lbl { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); min-width: 56px; }
+.num { width: 56px; } .num.wide { width: 70px; }
+#rdWave { cursor: crosshair; }
+#rdWave.grab { cursor: ew-resize; }
+body.embedded .topbar .brand small::after { content: ' · in Audio Lab'; }

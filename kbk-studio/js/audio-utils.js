@@ -176,6 +176,58 @@ export function equalStarts(clip, count) {
   return Array.from({ length: count }, (_, i) => (d * i) / count);
 }
 
+// ---- equal and custom chops ---------------------------------------------------
+// Chop points are start times in seconds. Each chop runs to the next point, the
+// last one to `to`, like slicing on an MPC.
+
+// `count` equal pieces between `from` and `to` (seconds).
+export function equalPoints(from, to, count) {
+  const n = Math.max(1, Math.min(64, Math.round(count) || 1));
+  const span = Math.max(0, to - from);
+  return Array.from({ length: n }, (_, i) => from + (span * i) / n);
+}
+
+// One chop every `beats` beats at `bpm`, from `from` to `to`. Pieces shorter
+// than a quarter of a step at the very end are dropped. At most `max` points.
+export function gridPoints(from, to, bpm, beats = 4, max = 64) {
+  const step = (60 / Math.max(20, Math.min(300, Number(bpm) || 0))) * Math.max(0.125, Number(beats) || 1);
+  const out = [];
+  for (let t = from; t < to - step * 0.25 - 1e-9 && out.length < max; t += step) out.push(+t.toFixed(6));
+  return out.length ? out : [from];
+}
+
+// Cleans chop points: sorted, inside [from, to), at least minGap apart, and
+// always starting at `from`.
+export function cleanPoints(points, from, to, minGap = 0.01) {
+  const pts = [...points].map(Number).filter((t) => Number.isFinite(t) && t > from + minGap && t < to - minGap).sort((a, b) => a - b);
+  const out = [from];
+  for (const t of pts) if (t - out[out.length - 1] >= minGap) out.push(t);
+  return out;
+}
+
+// Chop points to [start, end] ranges, at most `max` (the pads).
+export function pointsToRanges(points, from, to, { max = 16, minGap = 0.01 } = {}) {
+  // past the 16th line, the last pad still ends at the next line, not at `to`
+  const all = cleanPoints(points, from, to, minGap);
+  return all.slice(0, max).map((a, i) => [a, i + 1 < all.length ? all[i + 1] : to]);
+}
+
+// Every hit in the clip (seconds), for snapping chop lines and "mark hits".
+export function hitTimes(clip, { sensitivity = 1.5, minGapSec = 0.06 } = {}) {
+  const oc = onsetCurve(clip);
+  const peaks = onsetPeaks(oc, sensitivity).map((p) => p.f / oc.fps);
+  const out = [];
+  for (const t of peaks) if (!out.length || t - out[out.length - 1] >= minGapSec) out.push(t);
+  return out;
+}
+
+// The nearest hit to t within maxDist seconds, or t itself.
+export function snapTo(t, hits, maxDist = 0.05) {
+  let best = t, d = maxDist;
+  for (const h of hits || []) { const e = Math.abs(h - t); if (e < d) { d = e; best = h; } }
+  return best;
+}
+
 // ---- auto chop ---------------------------------------------------------------
 
 const HOP = 512;
@@ -212,8 +264,8 @@ function onsetPeaks({ flux, frames }, sensitivity = 1.5) {
 }
 
 // Tempo from the onset curve's autocorrelation, folded into 70-160 BPM.
-export function estimateTempo(clip, { min = 70, max = 160 } = {}) {
-  const oc = onsetCurve(clip);
+export function estimateTempo(clip, { min = 70, max = 160, curve = null } = {}) {
+  const oc = curve || onsetCurve(clip);
   const { flux, fps } = oc;
   const n = Math.min(oc.frames, Math.round(fps * 90)); // the first 90 s is plenty
   if (n < fps * 2) return 0;
@@ -278,7 +330,7 @@ export function autoChop(clip, { count = 16, oneShotSec = 1.5, loopSec = 20 } = 
     return { kind: 'loop', bpm: 0, ranges: starts.map((s, i) => [s, i + 1 < starts.length ? starts[i + 1] : hi]) };
   }
 
-  const bpm = estimateTempo(clip) || 90;
+  const bpm = estimateTempo(clip, { curve: oc }) || 90;
   const bar = Math.min(4, Math.max(1.2, 240 / bpm));
   const ranges = [];
   const span = (hi - lo) / count;

@@ -18,8 +18,11 @@ export class Helper {
   }
 
   // Served by the helper itself? Then use the same origin.
+  // Inside Knight Lyfe Audio Lab (/audio-lab/sampler/), Audio Lab is the helper.
   static sameOrigin() {
-    return typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && location.port === '8765' ? location.origin : null;
+    if (typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return null;
+    if (location.pathname.startsWith('/audio-lab/sampler')) return `${location.origin}/audio-lab/sampler/helper`;
+    return location.port === '8765' ? location.origin : null;
   }
 
   blockedReason() {

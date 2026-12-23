@@ -3,6 +3,7 @@ import { Engine } from './engine.js';
 import {
   peaks, slice, clipDuration, encodeWav, encodeAiff, encodeMp3, mp3Rate, decodeWav, normalize, trimSilence,
   toMono, toStereo, detectOnsets, equalStarts, autoChop, chopRanges, safeFileName, formatTime, fadeEdges,
+  equalPoints, gridPoints, cleanPoints, pointsToRanges, hitTimes, snapTo, estimateTempo,
 } from './audio-utils.js';
 import { normalizeAudioUrl, isMixedContent, filenameFromUrl, sniffAudio } from './url-tools.js';
 import {
@@ -27,7 +28,7 @@ const state = {
   sustained: new Set(),
   held: new Map(),     // note -> voice
   library: [],
-  reader: null,        // { clip, source }
+  reader: null,        // { clip, source, slices, points (chop lines, s), sel, hits }
   stemSource: null,
   converted: [],
   midiInput: 'all',
@@ -97,34 +98,71 @@ function toast(msg, kind = '') {
   setTimeout(() => t.remove(), kind === 'err' ? 7000 : 3500);
 }
 
-function drawWave(canvas, clip, { start = 0, end = 1, color = '#e8b931', playhead = null, slices = null } = {}) {
+// Peaks resampled to `cols` columns (for library rows drawn from stored peaks).
+function fitPeaks(pk, cols) {
+  const n = pk.length / 2, out = new Float32Array(cols * 2);
+  for (let x = 0; x < cols; x++) {
+    const a = Math.floor((x * n) / cols), b = Math.max(a + 1, Math.floor(((x + 1) * n) / cols));
+    let lo = 0, hi = 0;
+    for (let i = a; i < b && i < n; i++) { if (pk[i * 2] < lo) lo = pk[i * 2]; if (pk[i * 2 + 1] > hi) hi = pk[i * 2 + 1]; }
+    out[x * 2] = lo; out[x * 2 + 1] = hi;
+  }
+  return out;
+}
+
+// The waveform is drawn once into an offscreen bitmap and reused, so the
+// playhead and chop lines (redrawn every frame while playing or dragging)
+// only cost one image copy. That keeps older Intel Macs smooth.
+function drawWave(canvas, clip, { start = 0, end = 1, color = '#e8b931', playhead = null, slices = null, markers = null, selMarker = -1, peaksOnly = null } = {}) {
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(10, canvas.clientWidth), h = Math.max(10, canvas.clientHeight);
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
   const g = canvas.getContext('2d');
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.clearRect(0, 0, w, h);
-  if (!clip) return;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, canvas.width, canvas.height);
+  const src = clip || peaksOnly;
+  if (!src) return;
   const cols = Math.floor(w);
-  const pk = canvas._peaks && canvas._peaksFor === clip && canvas._peaks.length === cols * 2 ? canvas._peaks : peaks(clip, cols);
-  canvas._peaks = pk; canvas._peaksFor = clip;
-  const mid = h / 2;
-  const a = Math.min(start, end) * w, b = Math.max(start, end) * w;
-  for (let x = 0; x < cols; x++) {
-    const inside = x >= a && x <= b;
-    g.fillStyle = inside ? color : '#3a3f4d';
-    const lo = pk[x * 2], hi = pk[x * 2 + 1];
-    g.fillRect(x, mid - hi * mid * 0.95, 1, Math.max(1, (hi - lo) * mid * 0.95));
+  const key = `${canvas.width}x${canvas.height}|${start}|${end}|${color}`;
+  if (!canvas._bg || canvas._bgFor !== src || canvas._bgKey !== key) {
+    const bg = canvas._bg || document.createElement('canvas');
+    bg.width = canvas.width; bg.height = canvas.height;
+    const b2 = bg.getContext('2d');
+    b2.setTransform(dpr, 0, 0, dpr, 0, 0);
+    b2.clearRect(0, 0, w, h);
+    let pk;
+    if (clip) {
+      pk = canvas._peaks && canvas._peaksFor === clip && canvas._peaks.length === cols * 2 ? canvas._peaks : peaks(clip, cols);
+      canvas._peaks = pk; canvas._peaksFor = clip;
+    } else pk = fitPeaks(peaksOnly, cols);
+    const mid = h / 2;
+    const a = Math.min(start, end) * w, b = Math.max(start, end) * w;
+    for (let x = 0; x < cols; x++) {
+      b2.fillStyle = x >= a && x <= b ? color : '#3a3f4d';
+      const lo = pk[x * 2], hi = pk[x * 2 + 1];
+      b2.fillRect(x, mid - hi * mid * 0.95, 1, Math.max(1, (hi - lo) * mid * 0.95));
+    }
+    if (start > 0 || end < 1) {
+      b2.fillStyle = 'rgba(0,0,0,0.35)';
+      b2.fillRect(0, 0, a, h); b2.fillRect(b, 0, w - b, h);
+      b2.fillStyle = '#f6d77a';
+      b2.fillRect(a, 0, 1.5, h); b2.fillRect(b - 1.5, 0, 1.5, h);
+    }
+    canvas._bg = bg; canvas._bgFor = src; canvas._bgKey = key;
   }
-  if (start > 0 || end < 1) {
-    g.fillStyle = 'rgba(0,0,0,0.35)';
-    g.fillRect(0, 0, a, h); g.fillRect(b, 0, w - b, h);
-    g.fillStyle = '#f6d77a';
-    g.fillRect(a, 0, 1.5, h); g.fillRect(b - 1.5, 0, 1.5, h);
-  }
+  g.drawImage(canvas._bg, 0, 0);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (slices) {
     g.fillStyle = 'rgba(139,92,246,0.9)';
     for (const s of slices) g.fillRect(s * w, 0, 1, h);
+  }
+  if (markers) {
+    markers.forEach((m, i) => {
+      const x = m * w;
+      g.fillStyle = i === selMarker ? '#f472b6' : 'rgba(56,189,248,0.95)';
+      g.fillRect(x - (i === selMarker ? 1 : 0.5), 0, i === selMarker ? 2 : 1.5, h);
+      g.beginPath(); g.moveTo(x - 5, 0); g.lineTo(x + 5, 0); g.lineTo(x, 7); g.closePath(); g.fill();
+    });
   }
   if (playhead != null) { g.fillStyle = '#fff'; g.fillRect(playhead * w, 0, 1.5, h); }
 }
@@ -140,7 +178,23 @@ function padOptions(sel, preferEmpty = true) {
 function libOptions(sel, placeholder) {
   sel.innerHTML = '';
   sel.append(new Option(placeholder, ''));
-  for (const e of state.library) sel.append(new Option(`${e.name} (${formatTime(clipDuration(e.clip))})`, e.id));
+  for (const e of state.library) sel.append(new Option(`${e.name} (${formatTime(libDuration(e))})`, e.id));
+}
+
+// Library audio loads on first use, and only the few most recent stay in memory.
+const LIB_KEEP = 3;
+const libLoaded = [];
+const libDuration = (e) => (e.clip ? clipDuration(e.clip) : e.duration || 0);
+async function libClip(e) {
+  if (!e.clip) {
+    e.clip = await store.getClip(e.id);
+    if (!e.clip) throw new Error(`"${e.name}" couldn't be read back from this computer's storage.`);
+  }
+  const k = libLoaded.indexOf(e);
+  if (k >= 0) libLoaded.splice(k, 1);
+  libLoaded.unshift(e);
+  while (libLoaded.length > LIB_KEEP) { const old = libLoaded.pop(); if (old !== e) old.clip = null; }
+  return e.clip;
 }
 
 // ------------------------------------------------------------------- tabs --
@@ -272,10 +326,15 @@ function spreadToPads(clip, how = 'auto') {
     ranges = st.map((a, i) => [a, i + 1 < st.length ? st[i + 1] : dur]);
   }
   if (kind === 'oneshot') return null;
+  return spreadRanges(clip, ranges, { kind, bpm });
+}
+
+// Puts each [start, end] range (seconds) of `clip` on its own pad, in order.
+function spreadRanges(clip, ranges, { kind = 'custom', bpm = 0 } = {}) {
   engine.ensure();
   engine.stopAll();
   state.undoKit = engine.pads.map((p) => ({ ...p }));
-  const parts = chopRanges(clip, ranges, clip.name);
+  const parts = chopRanges(clip, ranges.slice(0, 16), clip.name);
   const cut = $('chopCut').checked;
   for (let i = 0; i < 16; i++) {
     if (i < parts.length) {
@@ -291,7 +350,7 @@ function spreadToPads(clip, how = 'auto') {
 }
 
 function chopMessage(r, name) {
-  const how = r.kind === 'song' ? ` (${Math.round(r.bpm)} BPM, one bar each, picked from across the whole song)` : r.kind === 'loop' ? ' at the hits' : '';
+  const how = r.kind === 'song' ? ` (${Math.round(r.bpm)} BPM, one bar each, picked from across the whole song)` : r.kind === 'loop' ? ' at the hits' : r.kind === 'custom' ? ' at your chop lines' : '';
   return `Chopped "${name}" into ${r.count} pads${how}. Play them from your keyboard or pads.`;
 }
 
@@ -386,13 +445,18 @@ function wireEditor() {
   $('edFile').onchange = (e) => { const f = e.target.files[0]; if (f) loadFileToPad(f, sel()); e.target.value = ''; };
   $('edFromLib').onchange = (e) => {
     const entry = state.library.find((x) => x.id === e.target.value);
-    if (entry) placeClip(entry.clip, sel(), entry.name);
+    if (entry) libClip(entry).then((c) => placeClip(c, sel(), entry.name)).catch((err) => toast(err.message, 'err'));
   };
   $('edChop').onclick = () => {
     const p = engine.pads[sel()];
     if (!p.clip) { editorStatus('Load a song or loop on this pad first.', 'err'); return; }
     const r = spreadToPads(p.clip, clipDuration(p.clip) <= 1.5 ? 'hits' : 'auto');
     if (r) { const msg = chopMessage(r, p.name || p.clip.name); editorStatus(msg, 'ok'); toast(msg, 'ok'); }
+  };
+  $('edChopEdit').onclick = () => {
+    const p = engine.pads[sel()];
+    if (!p.clip) { editorStatus('Load a song or loop on this pad first.', 'err'); return; }
+    setReader(p.clip, 'pad'); showTab('reader');
   };
   $('undoChop').onclick = undoChop;
   for (const id of ['autoChop', 'chopCut']) $(id).onchange = (e) => store.setSetting(id, e.target.checked);
@@ -693,8 +757,9 @@ async function doRead() {
   }
 }
 
-function setReader(clip, source) {
-  state.reader = { clip, source, slices: null };
+function setReader(clip, source, { bpm = null } = {}) {
+  state.reader = { clip, source, slices: null, points: [], sel: -1, hits: null };
+  if (bpm) $('chBpm').value = Math.round(bpm * 10) / 10;
   $('rdResult').hidden = false;
   $('rdName').textContent = clip.name;
   $('rdInfo').textContent = `${formatTime(clipDuration(clip))} · ${clip.channels.length === 1 ? 'mono' : 'stereo'} · ${clip.sampleRate} Hz`;
@@ -728,7 +793,8 @@ function chopReader(how) {
   }
   const [a] = readerRange();
   const d = clipDuration(state.reader.clip);
-  state.reader.slices = r.ranges.map(([s]) => (a + s) / d);
+  if (r.kind === 'song') state.reader.slices = r.ranges.map(([s]) => (a + s) / d);
+  else { state.reader.slices = null; state.reader.points = r.ranges.slice(1).map(([s]) => a + s); state.reader.sel = -1; }
   renderReaderWave();
   padOptions($('rdPad'));
   const msg = chopMessage(r, state.reader.clip.name);
@@ -743,7 +809,180 @@ function renderReaderWave(playhead = null) {
   $('rdStartOut').textContent = formatTime(a);
   $('rdEndOut').textContent = formatTime(b);
   const d = clipDuration(r.clip);
-  drawWave($('rdWave'), r.clip, { start: Number($('rdStart').value), end: Number($('rdEnd').value), playhead: playhead == null ? null : playhead / d, slices: r.slices });
+  drawWave($('rdWave'), r.clip, {
+    start: Number($('rdStart').value), end: Number($('rdEnd').value), playhead: playhead == null ? null : playhead / d,
+    slices: r.slices, markers: r.points.map((t) => t / d), selMarker: r.sel,
+  });
+  const n = cleanPoints(r.points, a, b).length;
+  $('chCount').textContent = n;
+  $('chToPads').textContent = n > 16 ? `Chop to pads (first 16 of ${n})` : `Chop to pads (${n})`;
+}
+
+// ---------------------------------------------------------------- chop editor --
+// Chop lines (state.reader.points) are start times in seconds. The selection's
+// start is always the first chop, and each chop runs to the next line.
+const GRAB_PX = 6;
+
+function readerHits() {
+  const r = state.reader;
+  if (!r.hits) r.hits = hitTimes(r.clip);
+  return r.hits;
+}
+
+function waveTime(ev) {
+  const c = $('rdWave'), box = c.getBoundingClientRect();
+  const f = Math.min(1, Math.max(0, (ev.clientX - box.left) / box.width));
+  return { t: f * clipDuration(state.reader.clip), px: ev.clientX - box.left, w: box.width };
+}
+
+function nearestLine(px, w) {
+  const r = state.reader, d = clipDuration(r.clip);
+  let best = -1, bd = GRAB_PX;
+  r.points.forEach((t, i) => { const e = Math.abs((t / d) * w - px); if (e <= bd) { bd = e; best = i; } });
+  return best;
+}
+
+function setPoints(points, sel = -1) {
+  const r = state.reader;
+  r.points = points; r.sel = sel; r.slices = null;
+  renderReaderWave();
+}
+
+function sortPoints() {
+  const r = state.reader;
+  const keep = r.sel >= 0 ? r.points[r.sel] : null;
+  r.points.sort((a, b) => a - b);
+  r.sel = keep == null ? -1 : r.points.indexOf(keep);
+}
+
+function playPieceAt(t) {
+  const [a, b] = readerRange();
+  const ranges = pointsToRanges(state.reader.points, a, b, { max: 999 });
+  const piece = ranges.find(([x, y]) => t >= x && t < y);
+  if (!piece) return;
+  engine.playClip(state.reader.clip, { start: piece[0], end: piece[1] });
+  animatePreview(renderReaderWave);
+}
+
+function wireChops() {
+  const c = $('rdWave');
+  let drag = -1;
+  c.addEventListener('mousedown', (ev) => {
+    if (!state.reader || ev.button !== 0) return;
+    engine.ensure();
+    const { t, px, w } = waveTime(ev);
+    if (ev.shiftKey) { playPieceAt(t); return; }
+    const hit = nearestLine(px, w);
+    const r = state.reader;
+    if (hit >= 0) { r.sel = hit; drag = hit; renderReaderWave(); return; }
+    const at = $('chSnap').checked ? snapTo(t, readerHits()) : t;
+    r.points.push(at); r.sel = r.points.length - 1; drag = r.sel; r.slices = null;
+    sortPoints(); drag = r.sel;
+    renderReaderWave();
+  });
+  window.addEventListener('mousemove', (ev) => {
+    if (!state.reader) return;
+    if (drag < 0) {
+      if (ev.target === c) { const { px, w } = waveTime(ev); c.classList.toggle('grab', nearestLine(px, w) >= 0); }
+      return;
+    }
+    state.reader.points[drag] = waveTime(ev).t;
+    renderReaderWave();
+  });
+  window.addEventListener('mouseup', () => {
+    if (drag < 0 || !state.reader) { drag = -1; return; }
+    const r = state.reader;
+    if ($('chSnap').checked) r.points[drag] = snapTo(r.points[drag], readerHits());
+    drag = -1;
+    sortPoints();
+    renderReaderWave();
+  });
+  const removeAt = (ev) => {
+    if (!state.reader) return;
+    const { px, w } = waveTime(ev);
+    const hit = nearestLine(px, w);
+    if (hit < 0) return;
+    ev.preventDefault();
+    state.reader.points.splice(hit, 1);
+    state.reader.sel = -1;
+    renderReaderWave();
+  };
+  c.addEventListener('dblclick', removeAt);
+  c.addEventListener('contextmenu', removeAt);
+
+  const nudge = (sec) => {
+    const r = state.reader;
+    if (!r || r.sel < 0) { toast('Click a chop line first.'); return; }
+    const d = clipDuration(r.clip);
+    r.points[r.sel] = Math.min(d, Math.max(0, r.points[r.sel] + sec));
+    sortPoints(); renderReaderWave();
+  };
+  const removeSel = () => {
+    const r = state.reader;
+    if (!r || r.sel < 0) { toast('Click a chop line first.'); return; }
+    r.points.splice(r.sel, 1); r.sel = -1; renderReaderWave();
+  };
+  $('chNudgeL').onclick = () => nudge(-0.01);
+  $('chNudgeR').onclick = () => nudge(0.01);
+  $('chDel').onclick = removeSel;
+  $('chClear').onclick = () => state.reader && setPoints([]);
+  window.addEventListener('keydown', (ev) => {
+    if (!state.reader || !document.querySelector('#tab-reader.on') || state.reader.sel < 0) return;
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || '') && document.activeElement.type !== 'range') return;
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') { ev.preventDefault(); ev.stopPropagation(); nudge((ev.key === 'ArrowLeft' ? -1 : 1) * (ev.shiftKey ? 0.001 : 0.01)); }
+    else if (ev.key === 'Delete' || ev.key === 'Backspace') { ev.preventDefault(); ev.stopPropagation(); removeSel(); }
+  }, true);
+
+  $('chEqual').onclick = () => {
+    if (!state.reader) return;
+    const n = Math.max(2, Math.min(16, Math.round(Number($('chN').value)) || 8));
+    $('chN').value = n;
+    const [a, b] = readerRange();
+    setPoints(equalPoints(a, b, n).slice(1));
+    toast(`${n} equal chops. Drag any line to adjust, then Chop to pads.`, 'ok');
+  };
+  $('chDetect').onclick = () => {
+    if (!state.reader) return;
+    // the first 90 s of the selection is plenty, and much faster on a long song
+    const [a, b] = readerRange();
+    const bpm = estimateTempo(slice(state.reader.clip, a, Math.min(b, a + 90)));
+    if (!bpm) { toast('Couldn\'t hear a steady beat. Type the BPM in.', 'err'); return; }
+    $('chBpm').value = bpm;
+    toast(`About ${bpm} BPM. Halve or double it if it feels off.`, 'ok');
+  };
+  $('chGridGo').onclick = () => {
+    if (!state.reader) return;
+    let bpm = Number($('chBpm').value);
+    if (!bpm) { $('chDetect').click(); bpm = Number($('chBpm').value); }
+    if (!bpm) return;
+    let [a, b] = readerRange();
+    const d = clipDuration(state.reader.clip);
+    if ($('chFromHit').checked) {
+      const first = readerHits().find((t) => t >= a - 1e-6 && t < Math.min(b, a + 4));
+      if (first != null && first > a) { a = first; $('rdStart').value = a / d; }
+    }
+    const beats = Number($('chGrid').value);
+    const pts = gridPoints(a, b, bpm, beats, 65);
+    setPoints(pts.slice(1));
+    const label = $('chGrid').selectedOptions[0].textContent;
+    toast(pts.length > 16 ? `${pts.length} chops (one every ${label}). The first 16 go on the pads; shorten the selection or pick a longer step.` : `${pts.length} chops, one every ${label} at ${bpm} BPM.`, pts.length > 16 ? '' : 'ok');
+  };
+  $('chHits').onclick = () => {
+    if (!state.reader) return;
+    const [a] = readerRange();
+    setPoints(detectOnsets(readerSelection(), { max: 16 }).slice(1).map((t) => a + t));
+  };
+  $('chToPads').onclick = () => {
+    const r = state.reader;
+    if (!r) return;
+    const [a, b] = readerRange();
+    const ranges = pointsToRanges(r.points, a, b);
+    if (ranges.length < 2) { toast('Add at least one chop line first: click the waveform, or use Mark equal / Mark grid / Mark hits.', 'err'); return; }
+    const res = spreadRanges(r.clip, ranges, { kind: 'custom' });
+    padOptions($('rdPad'));
+    const msg = chopMessage(res, r.clip.name);
+    readerLog(msg, 'ok'); toast(msg, 'ok');
+  };
 }
 
 function animatePreview(redraw) {
@@ -887,7 +1126,7 @@ function wireStems() {
     e.target.value = '';
     if (f) await stemFromFile(f);
   };
-  $('stFromLib').onchange = (e) => { const entry = state.library.find((x) => x.id === e.target.value); if (entry) setStemSource(entry.clip); };
+  $('stFromLib').onchange = (e) => { const entry = state.library.find((x) => x.id === e.target.value); if (entry) libClip(entry).then(setStemSource).catch((err) => toast(err.message, 'err')); };
   $('stGo').onclick = doStems;
   dropZone($('stDrop'), (files) => files[0] && stemFromFile(files[0]));
 }
@@ -979,8 +1218,10 @@ async function convertAll() {
 // ---------------------------------------------------------------- library --
 async function addToLibrary(clip, name, source) {
   if (!clip) return;
-  const entry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: name || clip.name, clip, source, added: Date.now() };
+  const entry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: name || clip.name, clip, source, added: Date.now(), duration: clipDuration(clip) };
   state.library.unshift(entry);
+  libLoaded.unshift(entry);
+  while (libLoaded.length > LIB_KEEP) libLoaded.pop().clip = null;
   try { await store.saveClip(entry); } catch (err) { toast(`Saved for this session only (${err.message})`, 'err'); }
   toast(`Saved "${entry.name}" to the library`, 'ok');
   refreshLibraryViews();
@@ -1002,29 +1243,32 @@ function renderLibrary() {
     row.className = 'row';
     row.innerHTML = `<div class="name"></div><canvas></canvas><div class="actions"><button data-a="play">▶</button><button data-a="stop">■</button><select data-a="pad"></select><button data-a="topad">To pad</button><button data-a="chop">Chop to pads</button><button data-a="open">Open in reader</button><select data-a="fmt" class="fmt-select"></select><button data-a="dl" class="primary">Download</button><button data-a="del" class="ghost danger" title="Delete">✕</button></div>`;
     row.querySelector('.name').textContent = e.name;
-    row.querySelector('.name').append(Object.assign(document.createElement('small'), { textContent: `${formatTime(clipDuration(e.clip))} · ${e.source || ''}` }));
+    row.querySelector('.name').append(Object.assign(document.createElement('small'), { textContent: `${formatTime(libDuration(e))} · ${e.source || ''}` }));
     list.append(row);
     const canvas = row.querySelector('canvas');
-    requestAnimationFrame(() => drawWave(canvas, e.clip));
+    requestAnimationFrame(() => (e.clip ? drawWave(canvas, e.clip) : drawWave(canvas, null, { peaksOnly: e.peaks })));
     const padSel = row.querySelector('[data-a="pad"]');
     padOptions(padSel);
     const fmt = row.querySelector('[data-a="fmt"]');
     for (const f of FORMATS) fmt.append(new Option(f.label, f.id));
     fmt.value = 'wav24';
-    row.querySelector('[data-a="play"]').onclick = () => { engine.playClip(e.clip); animatePreview((pos) => drawWave(canvas, e.clip, { playhead: pos == null ? null : pos / clipDuration(e.clip) })); };
+    const withClip = (fn) => async (ev) => { try { await libClip(e); await fn(ev); } catch (err) { toast(err.message, 'err'); } };
+    row.querySelector('[data-a="play"]').onclick = withClip(() => { engine.playClip(e.clip); const c = e.clip; animatePreview((pos) => drawWave(canvas, c, { playhead: pos == null ? null : pos / clipDuration(c) })); });
     row.querySelector('[data-a="stop"]').onclick = () => engine.stopPreview();
-    row.querySelector('[data-a="topad"]').onclick = () => { const i = Number(padSel.value); loadOntoPad(i, e.clip, e.name); toast(`On pad ${i + 1}`, 'ok'); padOptions(padSel); };
-    row.querySelector('[data-a="chop"]').onclick = () => {
+    row.querySelector('[data-a="topad"]').onclick = withClip(() => { const i = Number(padSel.value); loadOntoPad(i, e.clip, e.name); toast(`On pad ${i + 1}`, 'ok'); padOptions(padSel); });
+    row.querySelector('[data-a="chop"]').onclick = withClip(() => {
       const r = spreadToPads(e.clip, clipDuration(e.clip) <= 1.5 ? 'hits' : 'auto');
       if (r) { toast(chopMessage(r, e.name), 'ok'); showTab('pads'); } else toast('That one is a one-shot. Use "To pad".');
-    };
-    row.querySelector('[data-a="open"]').onclick = () => { setReader(e.clip, 'library'); showTab('reader'); };
+    });
+    row.querySelector('[data-a="open"]').onclick = withClip(() => { setReader(e.clip, 'library'); showTab('reader'); });
     row.querySelector('[data-a="dl"]').onclick = async (ev) => {
       ev.target.disabled = true;
+      try { await libClip(e); } catch (err) { toast(err.message, 'err'); ev.target.disabled = false; return; }
       try { const { bytes, ext } = await encodeAs(e.clip, fmt.value); download(bytes, safeFileName(e.name, ext)); } catch (err) { toast(err.message, 'err'); } finally { ev.target.disabled = false; }
     };
     row.querySelector('[data-a="del"]').onclick = async () => {
       state.library = state.library.filter((x) => x !== e);
+      { const k = libLoaded.indexOf(e); if (k >= 0) libLoaded.splice(k, 1); }
       await store.deleteClip(e.id).catch(() => {});
       refreshLibraryViews(); renderLibrary();
     };
@@ -1133,6 +1377,7 @@ function boot() {
   buildPads();
   wireEditor();
   wireReader();
+  wireChops();
   wireStems();
   wireConverter();
   wireLibrary();
@@ -1145,6 +1390,37 @@ function boot() {
   restore();
   initMidi();
   checkHelper();
+  wireAudioLab();
+}
+
+// ------------------------------------------------------------- Audio Lab --
+// Inside Audio Lab (same server), the page next to it can hand audio over:
+//   postMessage({ type: 'kbk-load', url, name, bpm, chop }) → loads it in the chop editor.
+function wireAudioLab() {
+  if (window.parent === window) return;
+  document.body.classList.add('embedded');
+  window.addEventListener('message', async (ev) => {
+    if (ev.origin !== location.origin || !ev.data || ev.data.type !== 'kbk-load') return;
+    const { url, name = 'audio', bpm = null, chop = 'none' } = ev.data;
+    engine.ensure();
+    showTab('reader');
+    $('rdLog').innerHTML = '';
+    readerLog(`Loading "${name}" from Audio Lab…`);
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`Audio Lab answered ${r.status}`);
+      const clip = await decodeBytes(await r.arrayBuffer(), name);
+      clip.name = name;
+      readerLog(`Ready: ${name}, ${formatTime(clipDuration(clip))}.`, 'ok');
+      setReader(clip, 'audio-lab', { bpm });
+      if (chop === 'auto') chopReader('auto');
+      ev.source?.postMessage({ type: 'kbk-loaded', name }, ev.origin);
+    } catch (err) {
+      readerLog(err.message, 'err');
+      ev.source?.postMessage({ type: 'kbk-load-failed', name, error: err.message }, ev.origin);
+    }
+  });
+  window.parent.postMessage({ type: 'kbk-ready' }, location.origin);
 }
 
 boot();
